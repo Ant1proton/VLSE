@@ -48,11 +48,4 @@ inline TokenKeyPair DeriveTokenAndKey(const oprf::OprfOutput& output) {
     return result;
 }
 
-inline Key128 LseAesKey(const oprf::OprfOutput& output) {
-    // Use the least-significant 128 bits of the big-endian group encoding.
-    Key128 key{};
-    std::copy(output.end() - key.size(), output.end(), key.begin());
-    return key;
-}
-
 }  // namespace vlse::protocol

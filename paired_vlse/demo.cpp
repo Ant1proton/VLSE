@@ -1,96 +1,91 @@
-#include <algorithm>
-#include <cstdint>
+#include "authenticated_results.h"
+#include "list_aead.h"
+#include <array>
 #include <iostream>
+#include <openssl/rand.h>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
-#include <openssl/rand.h>
-
-#include "aead_label.h"
-#include "ntl_oprf.h"
-#include "paired_vacuum_filter.h"
-#include "protocol_derivation.h"
-
 namespace {
-constexpr std::uint64_t kEpoch = 1;
-constexpr std::uint32_t kComponent = 0;
-
-std::vector<std::string> MakeKeywords(std::size_t count) {
-    std::vector<std::string> keywords;
-    keywords.reserve(count);
-    for (std::size_t i = 0; i < count; ++i) {
-        keywords.push_back("paired-demo-keyword/" + std::to_string(i));
-    }
-    return keywords;
+constexpr size_t D = 3;
+constexpr uint64_t epoch = 1;
+using vlse::protocol::TokenKeyPair;
+#ifdef VLSE_LIST_GCM
+using Record = vlse::list::Record<D>;
+#else
+using Record = vlse::protocol::AeadRecord<D>;
+#endif
+using Index = vlse::PairedVacuumFilter<43, Record>;
+Record Encrypt(const TokenKeyPair &key, const std::array<uint64_t, D> &ids,
+               size_t count) {
+#ifdef VLSE_LIST_GCM
+  return vlse::list::Encrypt<D>(key, epoch, ids, count);
+#else
+  Record record;
+  for (size_t j = 0; j < D; ++j)
+    record.components[j] =
+        vlse::EncryptLabel(key.key, epoch, key.token, static_cast<uint32_t>(j),
+                           j < count, j < count ? ids[j] : 0);
+  return record;
+#endif
 }
-
-vlse::oprf::OprfOutput RandomDerivationInput() {
-    vlse::oprf::OprfOutput output{};
-    if (RAND_bytes(output.data(), output.size()) != 1) {
-        throw std::runtime_error("RAND_bytes failed");
-    }
-    return output;
-}
-}  // namespace
-
+} // namespace
 int main() {
-    constexpr std::size_t kItems = 256;
-    const auto keywords = MakeKeywords(kItems);
+  try {
     vlse::oprf::NtlOprf oprf{vlse::oprf::SecretKey{}};
-    vlse::PairedVacuumFilter<43, vlse::AeadLabel> index(kItems);
-
-    for (std::size_t i = 0; i < keywords.size(); ++i) {
-        const auto derived = vlse::protocol::DeriveTokenAndKey(
-            oprf.DirectEvaluate(keywords[i]));
-        const auto label = vlse::EncryptLabel(
-            derived.key, kEpoch, derived.token, kComponent, true, i + 1);
-        if (!index.Insert(derived.token, label)) {
-            std::cerr << "insertion failed at item " << i << '\n';
-            return 1;
-        }
+    Index index(16);
+    const std::array<std::string, 2> keywords{"physics", "biology"};
+    const std::array<std::array<uint64_t, D>, 2> documents{
+        {{101, 203, 505}, {42, 0, 0}}};
+    const std::array<size_t, 2> lengths{3, 1};
+    for (size_t i = 0; i < keywords.size(); ++i) {
+      const auto key =
+          vlse::protocol::DeriveTokenAndKey(oprf.DirectEvaluate(keywords[i]));
+      if (!index.Insert(key.token, Encrypt(key, documents[i], lengths[i])))
+        throw std::runtime_error("index insertion failed");
     }
-
-    auto blinds = oprf.PrepareBlindPool(keywords.size());
-    for (std::size_t i = 0; i < keywords.size(); ++i) {
-        const auto derived = vlse::protocol::DeriveTokenAndKey(
-            oprf.EvaluatePrepared(keywords[i], blinds[i]));
-        const auto candidates = index.QueryAll(derived.token);
-        const bool found = std::any_of(
-            candidates.begin(), candidates.end(), [&](const vlse::AeadLabel& label) {
-                bool valid = false;
-                std::uint64_t document = 0;
-                return vlse::DecryptLabel(
-                           derived.key, kEpoch, derived.token, kComponent, label,
-                           &valid, &document) &&
-                       valid && document == i + 1;
-            });
-        if (!found) {
-            std::cerr << "authenticated QueryAll failed at item " << i << '\n';
-            return 1;
-        }
-    }
-
-    vlse::protocol::TokenKeyPair pending;
-    vlse::AeadLabel pending_label;
-    const std::size_t dummy_records = index.FillEmptySlots(
+    TokenKeyPair pending;
+    Record dummy;
+    index.FillEmptySlots(
         [&]() {
-            pending = vlse::protocol::DeriveTokenAndKey(RandomDerivationInput());
-            pending_label = vlse::EncryptLabel(
-                pending.key, kEpoch, pending.token, kComponent, false, 0);
-            return index.FingerprintForToken(pending.token);
+          vlse::oprf::OprfOutput random{};
+          if (RAND_bytes(random.data(), random.size()) != 1)
+            throw std::runtime_error("dummy randomness failed");
+          pending = vlse::protocol::DeriveTokenAndKey(random);
+          dummy = Encrypt(pending, {}, 0);
+          return index.FingerprintForToken(pending.token);
         },
-        [&]() { return pending_label; },
-        [](std::uint64_t) { return true; });
+        [&]() { return dummy; }, [](uint64_t) { return true; });
 
-    if (!index.padded() || index.size() != index.capacity()) {
-        std::cerr << "dummy padding did not fill every paired slot\n";
-        return 1;
+    const std::array<std::string, 3> queries{"physics", "biology", "unknown"};
+    auto blinds = oprf.PrepareBlindPool(queries.size());
+    for (size_t i = 0; i < queries.size(); ++i) {
+      const auto key = vlse::protocol::DeriveTokenAndKey(
+          oprf.EvaluatePrepared(queries[i], blinds[i]));
+      const auto candidates = index.QueryAll(key.token);
+      uint64_t attempts = 0;
+#ifdef VLSE_LIST_GCM
+      const auto result =
+          vlse::list::Collect<D, 8>(candidates, key, epoch, attempts);
+#else
+      const auto result = vlse::benchmark::CollectAuthenticatedResults<D, 8>(
+          candidates, key, epoch, attempts);
+#endif
+      std::cout << queries[i] << ":";
+      for (size_t j = 0; j < result.size; ++j)
+        std::cout << " " << result.documents[j];
+      std::cout << "\n";
+      const size_t expected = i < lengths.size() ? lengths[i] : 0;
+      if (result.size != expected || attempts != candidates.size() * D)
+        throw std::runtime_error("result count or traversal mismatch");
+      for (size_t j = 0; j < expected; ++j)
+        if (result.documents[j] != documents[i][j])
+          throw std::runtime_error("ID mismatch");
     }
-    std::cout << "paired_vlse_demo: PASS\n"
-              << "OPRF backend: " << vlse::oprf::PublicParameters::Identifier() << '\n'
-              << "TGen OPRFs/query: 1\n"
-              << "genuine AES-GCM records: " << kItems << '\n'
-              << "authenticated dummy records: " << dummy_records << '\n';
     return 0;
+  } catch (const std::exception &error) {
+    std::cerr << error.what() << "\n";
+    return 1;
+  }
 }

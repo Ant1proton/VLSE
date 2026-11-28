@@ -19,7 +19,7 @@ struct AuthenticatedResults {
     std::size_t size = 0;
 };
 
-// No expected answer is available to the protocol execution.
+// Collect, sort, and deduplicate every authenticated candidate component.
 // The caller includes this entire function in search/decrypt timing.
 template <std::size_t DMax, std::size_t MaxCandidates>
 inline AuthenticatedResults<DMax, MaxCandidates> CollectAuthenticatedResults(

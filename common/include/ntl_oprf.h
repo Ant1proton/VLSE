@@ -15,7 +15,7 @@ namespace vlse::oprf {
 // The wire values are fixed-width encodings of elements in a 3072-bit finite
 // field.  The prime-order subgroup and all scalars are 256 bits.  One OPRF
 // invocation therefore transfers one 384-byte request and one 384-byte
-// response, independently of the caller (LSE or either VLSE layout).
+// response for both VLSE record layouts.
 constexpr std::size_t kGroupElementBytes = 384;
 constexpr std::size_t kScalarBytes = 32;
 using OprfOutput = std::array<std::uint8_t, kGroupElementBytes>;

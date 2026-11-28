@@ -19,6 +19,9 @@
 
 #include "aead_label.h"
 #include "authenticated_results.h"
+#ifdef VLSE_LIST_GCM
+#include "list_aead.h"
+#endif
 #include "ntl_oprf.h"
 #include "paired_vacuum_filter.h"
 #include "protocol_derivation.h"
@@ -74,8 +77,8 @@ Options ParseOptions(int argc, char** argv) {
         } else if (argument == "--seed") {
             options.seed = ParseSize(consume("--seed"), "--seed");
         } else if (argument == "--help") {
-            std::cout << "Usage: vlse_protocol_benchmark [--layout paired] "
-                         "[--keywords N] [--queries Q] [--dmax 1|5|10|15|20] "
+            std::cout << "Usage: " << argv[0] << " [--layout paired] "
+                         "[--keywords N] [--queries Q] [--dmax 1|5|10|15|20|22|23|24|32] "
                          "[--seed S]\n";
             std::exit(0);
         } else {
@@ -110,13 +113,24 @@ OprfOutput RandomOprfShape() {
     return output;
 }
 
+#ifdef VLSE_LIST_GCM
+template <std::size_t D> using BenchmarkRecord = vlse::list::Record<D>;
+#else
+template <std::size_t D> using BenchmarkRecord = vlse::protocol::AeadRecord<D>;
+#endif
+
 template <std::size_t DMax>
-vlse::protocol::AeadRecord<DMax> MakeRecord(
+BenchmarkRecord<DMax> MakeRecord(
     const TokenKeyPair& derived,
     std::uint64_t epoch,
     std::uint64_t document_base,
     bool valid) {
-    vlse::protocol::AeadRecord<DMax> record;
+#ifdef VLSE_LIST_GCM
+    std::array<std::uint64_t,DMax> ids{};
+    if(valid) for(std::size_t j=0;j<DMax;++j) ids[j]=document_base+j;
+    return vlse::list::Encrypt<DMax>(derived,epoch,ids,valid?DMax:0);
+#else
+    BenchmarkRecord<DMax> record;
     const vlse::AeadKey128 key = derived.key;
     for (std::size_t j = 0; j < DMax; ++j) {
         record.components[j] = vlse::EncryptLabel(
@@ -128,11 +142,13 @@ vlse::protocol::AeadRecord<DMax> MakeRecord(
             valid ? document_base + j : 0);
     }
     return record;
+#endif
 }
 
 struct Metrics {
     double blind_precomputation_ms = 0;
     double setup_ms = 0;
+    double setup_encrypt_ms = 0;
     double setup_genuine_ms = 0;
     double setup_insert_ms = 0;
     double setup_dummy_ms = 0;
@@ -162,20 +178,23 @@ Metrics RunPaired(const Options& options) {
     const std::uint64_t epoch = options.seed;
     const auto keywords = MakeKeywords(options.keywords, options.seed);
     NtlOprf oprf{SecretKey{}};
-    using Record = vlse::protocol::AeadRecord<DMax>;
+    using Record = BenchmarkRecord<DMax>;
 
     const auto pre_start = Clock::now();
     auto blind_pool = oprf.PrepareBlindPool(options.queries);
     const auto pre_end = Clock::now();
 
+    double setup_encrypt_ms = 0;
     const auto setup_start = Clock::now();
     std::vector<std::pair<TokenKeyPair, Record>> genuine_records;
     genuine_records.reserve(keywords.size());
     for (std::size_t i = 0; i < keywords.size(); ++i) {
         const TokenKeyPair derived = vlse::protocol::DeriveTokenAndKey(
             oprf.DirectEvaluate(keywords[i]));
-        genuine_records.emplace_back(
-            derived, MakeRecord<DMax>(derived, epoch, i * DMax + 1, true));
+        const auto encrypt_start = Clock::now();
+        auto record = MakeRecord<DMax>(derived, epoch, i * DMax + 1, true);
+        setup_encrypt_ms += Milliseconds(Clock::now() - encrypt_start);
+        genuine_records.emplace_back(derived, record);
     }
     const auto genuine_end = Clock::now();
 
@@ -261,7 +280,11 @@ Metrics RunPaired(const Options& options) {
         candidate_records_max = std::max<std::uint64_t>(
             candidate_records_max, candidates.size());
         const auto results =
+#ifdef VLSE_LIST_GCM
+            vlse::list::Collect<
+#else
             vlse::benchmark::CollectAuthenticatedResults<
+#endif
                 DMax, 2 * Index::kSlotsPerBucket>(
                 candidates, derived, epoch, decrypt_component_attempts);
         const auto search_end = Clock::now();
@@ -299,6 +322,7 @@ Metrics RunPaired(const Options& options) {
 
     Metrics metrics;
     metrics.blind_precomputation_ms = Milliseconds(pre_end - pre_start);
+    metrics.setup_encrypt_ms = setup_encrypt_ms;
     metrics.setup_ms = Milliseconds(setup_end - setup_start);
     metrics.setup_genuine_ms = Milliseconds(genuine_end - setup_start);
     metrics.setup_insert_ms = Milliseconds(insert_end - genuine_end);
@@ -306,7 +330,7 @@ Metrics RunPaired(const Options& options) {
     metrics.tgen_ms = tgen_ms;
     metrics.search_decrypt_ms = search_ms;
     metrics.serialized_bytes = index->logical_fingerprint_bytes() +
-        index->capacity() * vlse::protocol::SerializedRecordBytes<DMax>();
+        index->capacity() * sizeof(BenchmarkRecord<DMax>);
     metrics.communication_bytes = index->total_logical_bytes() +
         options.queries * NtlOprf::CommunicationBytesPerEvaluation();
     metrics.dummy_records = dummies;
@@ -333,8 +357,12 @@ Metrics Dispatch(const Options& options) {
         case 10: return RunPaired<10>(options);
         case 15: return RunPaired<15>(options);
         case 20: return RunPaired<20>(options);
+        case 22: return RunPaired<22>(options);
+        case 23: return RunPaired<23>(options);
+        case 24: return RunPaired<24>(options);
+        case 32: return RunPaired<32>(options);
         default:
-            throw std::invalid_argument("--dmax must be one of 1,5,10,15,20");
+            throw std::invalid_argument("--dmax must be one of 1,5,10,15,20,22,23,24,32");
     }
 }
 
@@ -347,7 +375,11 @@ int main(int argc, char** argv) {
         const Metrics metrics = Dispatch(options);
         std::cout << std::fixed << std::setprecision(6)
                   << "RESULT"
+#ifdef VLSE_LIST_GCM
+                  << " protocol=vlse_list_gcm"
+#else
                   << " protocol=paired_vlse"
+#endif
                   << " backend=ntl_gmp_modp3072"
                   << " group=" << vlse::oprf::PublicParameters::Identifier()
                   << " modulus_bits=3072"
@@ -357,6 +389,7 @@ int main(int argc, char** argv) {
                   << " queries=" << options.queries
                   << " dmax=" << options.dmax
                   << " setup_ms=" << metrics.setup_ms
+                  << " setup_encrypt_ms=" << metrics.setup_encrypt_ms
                   << " setup_initialization_ms=0"
                   << " setup_genuine_ms=" << metrics.setup_genuine_ms
                   << " setup_insert_ms=" << metrics.setup_insert_ms
@@ -396,6 +429,18 @@ int main(int argc, char** argv) {
                   << " candidate_records_max=" << metrics.candidate_records_max
                   << " decrypt_component_attempts="
                   << metrics.decrypt_component_attempts
+#ifdef VLSE_LIST_GCM
+                  << " gcm_authentication_calls=" << metrics.candidate_records_total
+                  << " encoding=list_aes128_gcm"
+#else
+                  << " gcm_authentication_calls=" << metrics.decrypt_component_attempts
+                  << " encoding=component_aes128_gcm"
+#endif
+                  << " actual_ID_count=" << options.keywords * options.dmax
+                  << " fingerprint_bytes=" << metrics.capacity_slots / 4 * 21
+                  << " label_bytes=" << metrics.serialized_bytes - metrics.capacity_slots / 4 * 21
+                  << " query_ciphertext_bytes=" << metrics.candidate_records_total * options.dmax * 16
+                  << " kappa_target=128 lambda_candidate_target=40 fingerprint_bits=43"
                   << " keygen_included=0"
                   << " blind_precompute_included_in_online=0"
                   << " dataset_generation_included=0"
